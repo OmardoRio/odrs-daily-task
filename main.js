@@ -67,8 +67,20 @@ let currentOpenAtLogin = DEFAULT_OPEN_AT_LOGIN;
 // stops touching it (the list just scrolls internally instead).
 let windowStatePath = null;
 let isCustomized = false;
-let suppressBoundsTracking = false;
+let savedCustomBounds = null;
 let boundsSaveTimer = null;
+
+// Set by 'will-move'/'will-resize', which Electron only fires for a real
+// drag/resize by the user - never for our own setSize()/setBounds() calls,
+// nor for Windows itself relocating the window when a monitor is
+// disconnected, goes to sleep or is still waking up. Only user moves may
+// overwrite the saved custom layout.
+let userAdjusting = false;
+let displayChangeTimer = null;
+
+// How much of the widget must be on a monitor for a position to count as
+// visible (and so still reachable by mouse).
+const MIN_VISIBLE_PX = 40;
 
 function loadWindowState() {
   try {
@@ -126,11 +138,82 @@ function heightForTaskCount(count) {
 // manually resized the window (see isCustomized above).
 function resizeToTaskCount(count) {
   if (!mainWindow || isCustomized) return;
-  suppressBoundsTracking = true;
   mainWindow.setSize(WINDOW_WIDTH, heightForTaskCount(count), true);
-  setImmediate(() => {
-    suppressBoundsTracking = false;
+}
+
+function isOnSomeDisplay(bounds) {
+  return screen.getAllDisplays().some(({ workArea: area }) => {
+    const overlapWidth =
+      Math.min(bounds.x + bounds.width, area.x + area.width) - Math.max(bounds.x, area.x);
+    const overlapHeight =
+      Math.min(bounds.y + bounds.height, area.y + area.height) - Math.max(bounds.y, area.y);
+    return overlapWidth >= MIN_VISIBLE_PX && overlapHeight >= MIN_VISIBLE_PX;
   });
+}
+
+// Where the widget should be given the monitors Windows reports right now.
+// A saved custom position on a monitor that isn't there (yet) - typically a
+// second display still waking up when the app launches at login - falls
+// back to the default top-right corner of the primary screen instead of
+// opening off-screen, where not even the tray icon could bring it back.
+// The saved position itself is kept, so the widget returns to it as soon as
+// that monitor shows up (see onDisplaysChanged).
+function boundsForCurrentDisplays(taskCount) {
+  if (isCustomized && savedCustomBounds && isOnSomeDisplay(savedCustomBounds)) {
+    return savedCustomBounds;
+  }
+  const current = mainWindow ? mainWindow.getBounds() : null;
+  if (!isCustomized && current && isOnSomeDisplay(current)) return current;
+
+  const { workArea } = screen.getPrimaryDisplay();
+  const width = isCustomized && savedCustomBounds ? savedCustomBounds.width : WINDOW_WIDTH;
+  const height = isCustomized && savedCustomBounds
+    ? savedCustomBounds.height
+    : current
+    ? current.height
+    : heightForTaskCount(taskCount);
+  return {
+    x: workArea.x + workArea.width - width - WINDOW_MARGIN,
+    y: workArea.y + WINDOW_MARGIN,
+    width,
+    height,
+  };
+}
+
+function placeWindowForCurrentDisplays() {
+  if (!mainWindow) return;
+  const target = boundsForCurrentDisplays(0);
+  const current = mainWindow.getBounds();
+  if (
+    current.x === target.x &&
+    current.y === target.y &&
+    current.width === target.width &&
+    current.height === target.height
+  ) {
+    return;
+  }
+  mainWindow.setBounds(target);
+  // Moving between monitors with different scaling can leave the size off
+  // after the first call on Windows; a second call settles it.
+  const after = mainWindow.getBounds();
+  if (after.width !== target.width || after.height !== target.height) {
+    mainWindow.setBounds(target);
+  }
+}
+
+// Monitors connecting, disconnecting or changing scale. Windows also shuffles
+// windows around on its own while this happens, so wait for things to settle
+// before putting the widget where it belongs.
+function onDisplaysChanged() {
+  clearTimeout(displayChangeTimer);
+  displayChangeTimer = setTimeout(placeWindowForCurrentDisplays, 1500);
+}
+
+function showMainWindow() {
+  if (!mainWindow) return;
+  placeWindowForCurrentDisplays();
+  mainWindow.show();
+  mainWindow.focus();
 }
 
 function toggleMainWindow() {
@@ -138,25 +221,18 @@ function toggleMainWindow() {
   if (mainWindow.isVisible()) {
     mainWindow.hide();
   } else {
-    mainWindow.show();
-    mainWindow.focus();
+    showMainWindow();
   }
 }
 
 function createWindow(initialTaskCount) {
   const savedState = loadWindowState();
   isCustomized = Boolean(savedState && savedState.customized);
+  savedCustomBounds = isCustomized
+    ? { x: savedState.x, y: savedState.y, width: savedState.width, height: savedState.height }
+    : null;
 
-  let x, y, width, height;
-  if (isCustomized) {
-    ({ x, y, width, height } = savedState);
-  } else {
-    const { workArea } = screen.getPrimaryDisplay();
-    width = WINDOW_WIDTH;
-    x = workArea.x + workArea.width - width - WINDOW_MARGIN;
-    y = workArea.y + WINDOW_MARGIN;
-    height = heightForTaskCount(initialTaskCount);
-  }
+  const { x, y, width, height } = boundsForCurrentDisplays(initialTaskCount);
 
   mainWindow = new BrowserWindow({
     width,
@@ -182,9 +258,17 @@ function createWindow(initialTaskCount) {
   mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 
-  mainWindow.once('ready-to-show', () => {
+  // Normally shown as soon as the page has painted. At login the machine can
+  // be busy enough that 'ready-to-show' never arrives, so show it anyway
+  // after a few seconds rather than leave it hidden.
+  let shownOnce = false;
+  const showFirstTime = () => {
+    if (shownOnce || !mainWindow) return;
+    shownOnce = true;
     mainWindow.show();
-  });
+  };
+  mainWindow.once('ready-to-show', showFirstTime);
+  setTimeout(showFirstTime, 5000);
 
   // Deliberately hide() rather than minimize() to the taskbar: Windows 11
   // automatically throttles minimized windows into "Efficiency Mode" after a
@@ -200,16 +284,26 @@ function createWindow(initialTaskCount) {
     }
   });
 
-  // Any drag (move) or manual resize the user does themselves - as opposed
-  // to our own programmatic setSize() calls above, which set
-  // suppressBoundsTracking - becomes their permanent custom layout.
+  // Any drag (move) or manual resize the user does themselves becomes their
+  // permanent custom layout. Our own setSize()/setBounds() calls and
+  // Windows moving the window during monitor changes don't count (see
+  // userAdjusting above). Merged into the saved state so opacity and the
+  // open-at-login choice survive a drag.
+  mainWindow.on('will-move', () => {
+    userAdjusting = true;
+  });
+  mainWindow.on('will-resize', () => {
+    userAdjusting = true;
+  });
   const persistBoundsIfUserInitiated = () => {
-    if (suppressBoundsTracking || !mainWindow) return;
+    if (!userAdjusting || !mainWindow) return;
     isCustomized = true;
     clearTimeout(boundsSaveTimer);
     boundsSaveTimer = setTimeout(() => {
+      userAdjusting = false;
       if (!mainWindow) return;
-      saveWindowState({ ...mainWindow.getBounds(), customized: true });
+      savedCustomBounds = mainWindow.getBounds();
+      saveWindowState({ ...(loadWindowState() || {}), ...savedCustomBounds, customized: true });
     }, 300);
   };
   mainWindow.on('resize', persistBoundsIfUserInitiated);
@@ -397,9 +491,7 @@ function checkDailyRollover() {
 // Someone tried to open a second copy - it already quit itself above, so
 // this just means: surface the one window we actually have.
 app.on('second-instance', () => {
-  if (!mainWindow) return;
-  mainWindow.show();
-  mainWindow.focus();
+  showMainWindow();
 });
 
 app.whenReady().then(() => {
@@ -412,6 +504,9 @@ app.whenReady().then(() => {
   setOpenAtLogin(typeof savedOpenAtLogin === 'boolean' ? savedOpenAtLogin : DEFAULT_OPEN_AT_LOGIN);
   const initialState = taskStore.getState();
   createWindow(initialState.tasks.length);
+  screen.on('display-added', onDisplaysChanged);
+  screen.on('display-removed', onDisplaysChanged);
+  screen.on('display-metrics-changed', onDisplaysChanged);
   createTray();
   setupAutoUpdater();
   setInterval(checkDailyRollover, 60 * 1000);
@@ -424,7 +519,7 @@ app.whenReady().then(() => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow(taskStore.getState().tasks.length);
     } else {
-      mainWindow.show();
+      showMainWindow();
     }
   });
 });
